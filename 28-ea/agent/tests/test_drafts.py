@@ -112,6 +112,12 @@ def test_triage_takes_first_json_object_with_chatter():
     assert out["draft"] is None
 
 
+def test_triage_reads_json_inside_markdown_fence():
+    body = "```json\n" + reply(True, "Hi Alice,\n\nThanks — I'll check and come back.\n\nTeam Lead") + "\n```"
+    out = triage(message(), ME, FakeLLM([body]))
+    assert out["needs_reply"] is True and out["draft"] and "Thanks" in out["draft"]
+
+
 def test_triage_false_with_draft_drops_draft():
     llm = FakeLLM([reply(False, "some text")])
     out = triage(message(), ME, llm)

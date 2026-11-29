@@ -691,8 +691,13 @@ def fence(text: str, limit: int = 4000) -> str:
 
 
 def _first_json_object(text: str):
+    """First JSON object in the model reply. Tolerates markdown fences (``` / ```json) around or before the object."""
     text = (text or "").strip()
-    text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text)
+    fenced = re.search(r"```(?:json)?\s*(\{[\s\S]*?\})\s*```", text, re.I)
+    if fenced:
+        text = fenced.group(1).strip()
+    else:
+        text = re.sub(r"^```[a-zA-Z]*\s*|\s*```$", "", text)
     decoder = json.JSONDecoder()
     for i, ch in enumerate(text):
         if ch == "{":

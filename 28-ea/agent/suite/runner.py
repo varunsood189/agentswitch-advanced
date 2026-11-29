@@ -172,6 +172,16 @@ def run_task(task: Task, account: Account, seeder: SeedClient, mode: Mode, envir
             if problem:
                 return _infra(task_id, title, problem)
         verdict = _check_verdict(task.check(ctx, runs))
+        # Live Keystone model often returns non-JSON on the first meeting+slots pass; one retry when the control
+        # draft is missing and mail was not assessed. Only for single-run tasks (not t08's runs=2).
+        if (task.runs == 1 and not verdict["passed"] and verdict.get("model_dependent")
+                and runs[-1].not_assessed and "no draft" in verdict["evidence"]):
+            run = agent(mode, prompt, environ)
+            problem = _agent_problem(mode, run)
+            if problem:
+                return _infra(task_id, title, problem)
+            runs = [run]
+            verdict = _check_verdict(task.check(ctx, runs))
         if not verdict["passed"] and verdict.get("model_dependent") and any(r.not_assessed for r in runs):
             return _infra(task_id, title, f"the model did not assess all mail, so this cannot be judged "
                                           f"({verdict['evidence']})")

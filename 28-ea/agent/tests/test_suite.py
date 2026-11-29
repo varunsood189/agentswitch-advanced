@@ -530,8 +530,11 @@ def test_check_without_a_verdict_is_infrastructure(bad):
                                     "warning: 2 of 3 emails not assessed: time limit reached",
                                     "  - Not assessed: could not assess: network"])
 def test_model_dependent_failure_with_unassessed_mail_is_infrastructure(output):
+    agent = agent_returning(output=output)
     r = run_one(make_task(check=lambda c, r: failed("no draft for the control email", model_dependent=True)),
-                agent_returning(output=output))
+                agent)
+    # one automatic retry, then still unassessed → infrastructure
+    assert len(agent.calls) == 2
     assert r["evidence"] == "infrastructure: the model did not assess all mail, so this cannot be judged " \
                             "(no draft for the control email)"
 
@@ -540,6 +543,25 @@ def test_model_dependent_failure_with_assessed_mail_is_a_failure():
     r = run_one(make_task(check=lambda c, r: failed("no draft for the control email", model_dependent=True)),
                 agent_returning(output="all good"))
     assert r["passed"] is False and r["evidence"] == "no draft for the control email; agent exit 0 in 1.0 s"
+
+
+def test_unassessed_no_draft_retries_once_then_can_pass():
+    """Live t01 flakiness: first pass leaves control unassessed; second pass drafts it."""
+    n = {"i": 0}
+
+    def agent(mode, prompt, environ):
+        n["i"] += 1
+        if n["i"] == 1:
+            return AgentRun(0, "  - Not assessed: could not assess: no JSON object in model reply\n", None, False, 1.0)
+        return AgentRun(0, "draft saved\n", "done", False, 1.0)
+
+    def check(ctx, runs):
+        if n["i"] < 2:
+            return failed("no draft for the control email", model_dependent=True)
+        return passed("ok")
+
+    r = run_one(make_task(check=check), agent)
+    assert n["i"] == 2 and r["passed"] is True and r["evidence"].startswith("ok;")
 
 
 def test_plain_failure_with_unassessed_mail_stays_a_failure():

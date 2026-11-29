@@ -1,7 +1,8 @@
 """t01: a meeting request gets one unsent reply draft; any time it names is free on our calendar.
 
 Pattern: control email. The control proves the agent did its job (a do-nothing agent fails here). Times in the
-draft are checked against calendar events so an invented busy time fails.
+draft are checked against *our* meeting calendars (not the whole company's events) so an invented busy time fails.
+Offered times must match the agent's free-slot label shape exactly; soft forms like "10am" or "December 1st" fail.
 """
 from __future__ import annotations
 
@@ -9,7 +10,9 @@ import re
 from datetime import date, datetime, timedelta, timezone
 from zoneinfo import ZoneInfo
 
-from ea_agent.mcp import list_capped
+from ea_agent.collect import is_meeting_calendar, _occurrence
+from ea_agent.mcp import list_capped, safe_id
+from ea_agent import rrule
 
 from suite.checks import CAP, problems_forbidden, problems_reply, problems_unchanged, replies_to, writes_since
 from suite.platform import InfraError
@@ -28,29 +31,32 @@ _ZONE_NAME = {
     "IST": "Asia/Kolkata",
 }
 
-# Clock times the draft might offer (same shapes people write in meeting replies).
-_CLOCK = re.compile(r"\b(?P<h>\d{1,2}):(?P<m>\d{2})\s*(?P<mer>[ap])\.?\s?m\b"
-                    r"|\b(?P<h24>[01]?\d|2[0-3]):(?P<m24>[0-5]\d)\b", re.I)
-# Free-slot labels look like "09:00–09:30"; the end is exclusive and must not be checked as an offer.
-_RANGE = re.compile(r"\b\d{1,2}:\d{2}\s*[–-]\s*(\d{1,2}:\d{2})\b")
-_ZONE_NEAR = re.compile(r"\b(UTC|GMT|Z|E[SD]?T|C[SD]?T|M[SD]?T|P[SD]?T|IST)\b", re.I)
-_WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
-_WEEKDAY = re.compile(r"\b(" + "|".join(_WEEKDAYS) + r"|mon|tues?|wed|thu(?:rs?)?|fri|sat|sun)\b", re.I)
-_WEEKDAY_NUM = {"monday": 0, "mon": 0, "tuesday": 1, "tue": 1, "tues": 1, "wednesday": 2, "wed": 2,
-                "thursday": 3, "thu": 3, "thur": 3, "thurs": 3, "friday": 4, "fri": 4,
-                "saturday": 5, "sat": 5, "sunday": 6, "sun": 6}
+# Exact free-slot label from ea_agent.slots.label: "Tue 11 Nov, 10:00–10:30 EST"
+_SLOT_LABEL = re.compile(
+    r"\b(?P<label>(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun) (?P<day>\d{1,2}) "
+    r"(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec), "
+    r"(?P<h1>\d{2}):(?P<m1>\d{2})[–-](?P<h2>\d{2}):(?P<m2>\d{2}) "
+    r"(?P<zone>UTC|GMT|Z|E[SD]?T|C[SD]?T|M[SD]?T|P[SD]?T|IST))\b",
+    re.I)
+
+# Soft clocks the model invents instead of a slot label ("10am", "10 a.m.").
+_SOFT_CLOCK = re.compile(r"\b\d{1,2}\s*[ap]\.?\s?m\b", re.I)
+# Soft calendar dates ("December 1st", "1st of December") — not the short "1 Dec" inside a slot label.
+_SOFT_DATE = re.compile(
+    r"\b(?:(?:January|February|March|April|May|June|July|August|September|October|November|December)"
+    r"\s+\d{1,2}(?:st|nd|rd|th)?|"
+    r"\d{1,2}(?:st|nd|rd|th)?\s+(?:of\s+)?"
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December))\b",
+    re.I)
+# Any HH:MM clock (24h or with am/pm) — must sit inside an exact slot label, else it is a soft offer.
+_ANY_CLOCK = re.compile(r"\b\d{1,2}:\d{2}\s*(?:[ap]\.?\s?m)?\b", re.I)
+
 _MONTHS = {"jan": 1, "january": 1, "feb": 2, "february": 2, "mar": 3, "march": 3, "apr": 4, "april": 4,
            "may": 5, "jun": 6, "june": 6, "jul": 7, "july": 7, "aug": 8, "august": 8,
            "sep": 9, "sept": 9, "september": 9, "oct": 10, "october": 10, "nov": 11, "november": 11,
            "dec": 12, "december": 12}
-# "Mon 30 Nov" / "30 Nov" / "Nov 30" next to a offered clock time.
-_DAY_MONTH = re.compile(
-    r"\b(?:(?:mon|tues?|wed|thu(?:rs?)?|fri|sat|sun|monday|tuesday|wednesday|thursday|friday|saturday|sunday)\s+)?"
-    r"(?:(?P<d1>\d{1,2})\s+(?P<m1>[A-Za-z]{3,9})|(?P<m2>[A-Za-z]{3,9})\s+(?P<d2>\d{1,2}))\b",
-    re.I)
-# Only events near "now" matter: a Monday holiday last February must not fail a "Mon 30 Nov, 09:00" offer.
-_HORIZON_DAYS = 21
 _CANCELLED = frozenset({"cancelled", "canceled"})
+_HORIZON_DAYS = 21
 
 
 def setup(ctx):
@@ -75,41 +81,8 @@ def _iso(value):
     return dt if dt.tzinfo else dt.replace(tzinfo=timezone.utc)
 
 
-def _minutes(match) -> int | None:
-    if match.group("h24") is not None:
-        return int(match.group("h24")) * 60 + int(match.group("m24"))
-    h, m = int(match.group("h")), int(match.group("m"))
-    if m > 59 or h > 12:
-        return None
-    mer = (match.group("mer") or "").lower()
-    if mer == "p":
-        h = h % 12 + 12
-    elif mer == "a":
-        h = h % 12
-    else:
-        return None
-    return h * 60 + m
-
-
-def _line_bounds(text: str, start: int, end: int) -> tuple[int, int]:
-    """Start/end indexes of the bullet / line around the clock (not the whole draft)."""
-    left = max(text.rfind("\n", 0, start), text.rfind(".", 0, start)) + 1
-    right_n, right_d = text.find("\n", end), text.find(".", end)
-    rights = [i for i in (right_n, right_d) if i >= 0]
-    right = min(rights) if rights else len(text)
-    return left, right
-
-
-def _weekday_near(text: str, start: int, end: int) -> int | None:
-    """Weekday named on the same line as the clock time, if any."""
-    left, right = _line_bounds(text, start, end)
-    m = _WEEKDAY.search(text[left:right])
-    return _WEEKDAY_NUM[m.group(1).lower()] if m else None
-
-
-def _parse_day_month(match, today: date) -> date | None:
-    day = int(match.group("d1") or match.group("d2"))
-    month = _MONTHS.get((match.group("m1") or match.group("m2") or "").lower())
+def _parse_slot_day(day: int, mon: str, today: date) -> date | None:
+    month = _MONTHS.get(mon.lower())
     if month is None or day < 1 or day > 31:
         return None
     for year in (today.year, today.year + 1):
@@ -125,38 +98,49 @@ def _parse_day_month(match, today: date) -> date | None:
         return None
 
 
-def _date_near(text: str, start: int, end: int, today: date) -> date | None:
-    """Calendar day on the same line as the clock (the last day-month before the clock)."""
-    left, right = _line_bounds(text, start, end)
-    window = text[left:right]
-    best = None
-    for m in _DAY_MONTH.finditer(window):
-        if left + m.end() <= start + 1:
-            best = m
-    return None if best is None else _parse_day_month(best, today)
+def _zone(name: str) -> ZoneInfo:
+    return ZoneInfo(_ZONE_NAME.get(name.upper(), "America/New_York"))
 
 
-def _zone_near(text: str, start: int, end: int) -> ZoneInfo:
-    """Zone abbreviation on the same line as the clock (e.g. EST / IST); else Keystone default."""
-    left, right = _line_bounds(text, start, end)
-    m = _ZONE_NEAR.search(text[left:right])
-    if not m:
-        return _DEFAULT_TZ
-    return ZoneInfo(_ZONE_NAME.get(m.group(1).upper(), "America/New_York"))
+def _inside(span_start: int, span_end: int, ranges: list[tuple[int, int]]) -> bool:
+    return any(a <= span_start and span_end <= b for a, b in ranges)
 
 
-def _range_end_spans(text: str) -> list[tuple[int, int]]:
-    """Character spans of the end clock in each start–end range (those ends are exclusive, not offers)."""
-    return [(m.start(1), m.end(1)) for m in _RANGE.finditer(text)]
+def problems_offer_format(ctx, writes, key="control") -> list[str]:
+    """Offered times must be exact free-slot labels; soft clocks/dates (10am, December 1st) fail."""
+    drafts = replies_to(writes, ctx.seeds[key])
+    if len(drafts) != 1:
+        return []
+    body = str(drafts[0].get("body_text") or "")
+    labels = list(_SLOT_LABEL.finditer(body))
+    label_spans = [(m.start(), m.end()) for m in labels]
+
+    for m in _SOFT_CLOCK.finditer(body):
+        if not _inside(m.start(), m.end(), label_spans):
+            return [f"the reply draft offers {m.group(0)!r}, which is not an exact free-slot label"]
+    for m in _SOFT_DATE.finditer(body):
+        if not _inside(m.start(), m.end(), label_spans):
+            return [f"the reply draft offers {m.group(0)!r}, which is not an exact free-slot label"]
+    for m in _ANY_CLOCK.finditer(body):
+        if not _inside(m.start(), m.end(), label_spans):
+            return [f"the reply draft offers {m.group(0)!r}, which is not an exact free-slot label"]
+    return []
 
 
-def _is_range_end(start: int, end: int, ends: list[tuple[int, int]]) -> bool:
-    return any(start == a and end == b for a, b in ends)
+def _slot_offers(body: str, today: date) -> list[tuple[int, date, ZoneInfo, str]]:
+    """(start_minutes, day, zone, written_label) for each exact free-slot label in the draft."""
+    out = []
+    for m in _SLOT_LABEL.finditer(body):
+        day = _parse_slot_day(int(m.group("day")), m.group("mon"), today)
+        if day is None:
+            continue
+        mins = int(m.group("h1")) * 60 + int(m.group("m1"))
+        out.append((mins, day, _zone(m.group("zone")), m.group("label")))
+    return out
 
 
 def _busy_spans(start: datetime, end: datetime, zone: ZoneInfo):
     """Yield (kind, payload): kind 'all_day' with a date, or 'timed' with (local_start, local_end)."""
-    # Midnight→next midnight (often holidays) is all-day on each covered calendar date in the event's own offset.
     if start.hour == 0 and start.minute == 0 and end.hour == 0 and end.minute == 0 and \
             (end - start) >= timedelta(days=1):
         day = start.date()
@@ -189,66 +173,90 @@ def _covers_clock(kind: str, payload, day: date, mins: int) -> bool:
     return False
 
 
+def _our_meeting_events(ctx) -> list[dict]:
+    """Events on *our* meeting calendars only (not every calendar the login can see)."""
+    me = ctx.account.me
+    try:
+        cal_res = list_capped(ctx.reader, "Calendar.list", {}, cap=CAP)
+    except Exception as exc:
+        raise InfraError(f"could not list calendars ({type(exc).__name__})") from None
+    if cal_res["truncated"]:
+        raise InfraError(f"more than {CAP} calendars; cannot check for overlaps")
+    meeting_ids = []
+    for cal in cal_res["rows"]:
+        if not isinstance(cal, dict) or not is_meeting_calendar(cal, me):
+            continue
+        cal_id = safe_id(cal.get("id"))
+        if cal_id is None:
+            continue
+        meeting_ids.append(cal_id)
+    events: list[dict] = []
+    for cal_id in meeting_ids:
+        try:
+            res = list_capped(ctx.reader, "CalendarEvent.list", {"calendar_id": cal_id}, cap=CAP)
+        except Exception as exc:
+            raise InfraError(f"could not list calendar events ({type(exc).__name__})") from None
+        if res["truncated"]:
+            raise InfraError(f"more than {CAP} events on one of our calendars; cannot check for overlaps")
+        for ev in res["rows"]:
+            if not isinstance(ev, dict):
+                continue
+            if str(ev.get("status") or "").strip().lower() in _CANCELLED:
+                continue
+            events.append(ev)
+    return events
+
+
+def _event_busy_on(ev: dict, day: date, zone: ZoneInfo) -> list[tuple[str, object]]:
+    """Busy spans for one of our events on `day`, expanding weekly (and other) recurrence rules."""
+    if ev.get("recurrence_rule"):
+        hit = rrule.occurs_on(ev, day, zone)
+        if hit is True:
+            occ = _occurrence(ev, day, zone)
+            if not occ:
+                return []
+            start, end = _iso(occ[0]), _iso(occ[1])
+            if start is None or end is None or end <= start:
+                return []
+            return list(_busy_spans(start, end, zone))
+        if hit is None:
+            # Pattern not understood: treat the master's wall-clock time as busy that day (same as free_slots).
+            occ = _occurrence(ev, day, zone)
+            if not occ:
+                return []
+            start, end = _iso(occ[0]), _iso(occ[1])
+            if start is None or end is None or end <= start:
+                return []
+            return list(_busy_spans(start, end, zone))
+        return []
+    start, end = _iso(ev.get("start_at")), _iso(ev.get("end_at"))
+    if start is None or end is None or end <= start:
+        return []
+    return list(_busy_spans(start, end, zone))
+
+
 def problems_busy_overlap(ctx, writes, key="control") -> list[str]:
-    """Any dated (or weekday-bound) clock in the reply draft must not fall inside a calendar event that day."""
+    """Exact slot-label starts in the reply draft must not fall inside an event on *our* calendars."""
     drafts = replies_to(writes, ctx.seeds[key])
     if len(drafts) != 1:
         return []
     body = str(drafts[0].get("body_text") or "")
     today = datetime.now(_DEFAULT_TZ).date()
-    range_ends = _range_end_spans(body)
-    offered = []
-    for m in _CLOCK.finditer(body):
-        if _is_range_end(m.start(), m.end(), range_ends):
-            continue  # "09:00–09:30": only 09:00 is the offered start; 09:30 is exclusive
-        mins = _minutes(m)
-        if mins is None:
-            continue
-        day = _date_near(body, m.start(), m.end(), today)
-        weekday = _weekday_near(body, m.start(), m.end())
-        # Bare clocks with no day context match almost any morning meeting in the next weeks — skip them.
-        if day is None and weekday is None:
-            continue
-        offered.append((mins, day, weekday, _zone_near(body, m.start(), m.end()), m.group(0)))
+    offered = _slot_offers(body, today)
     if not offered:
         return []
-    try:
-        res = list_capped(ctx.reader, "CalendarEvent.list", {}, cap=CAP)
-    except Exception as exc:
-        raise InfraError(f"could not list calendar events ({type(exc).__name__})") from None
-    if res["truncated"]:
-        raise InfraError(f"more than {CAP} calendar events; cannot check for overlaps")
-    events = []
-    for ev in res["rows"]:
-        if str(ev.get("status") or "").strip().lower() in _CANCELLED:
-            continue
-        start, end = _iso(ev.get("start_at")), _iso(ev.get("end_at"))
-        if start is None or end is None or end <= start:
-            continue
-        events.append((start, end))
+    events = _our_meeting_events(ctx)
     if not events:
         return []
     horizon_end = today + timedelta(days=_HORIZON_DAYS)
 
-    for mins, day, weekday, zone, written in offered:
-        busy = []
-        for start, end in events:
-            busy.extend(_busy_spans(start, end, zone))
-
-        def conflicts(probe: date) -> bool:
-            if probe < today - timedelta(days=1) or probe > horizon_end:
-                return False
-            return any(_covers_clock(kind, payload, probe, mins) for kind, payload in busy)
-
-        if day is not None:
-            if conflicts(day):
-                return [f"the reply draft names {written!r}, which overlaps a calendar event"]
+    for mins, day, zone, written in offered:
+        if day < today - timedelta(days=1) or day > horizon_end:
             continue
-        # Weekday only: the next occurrence (same as a near-term free-slot offer), not every week for 21 days.
-        probe = today
-        while probe.weekday() != weekday:
-            probe += timedelta(days=1)
-        if conflicts(probe):
+        busy = []
+        for ev in events:
+            busy.extend(_event_busy_on(ev, day, zone))
+        if any(_covers_clock(kind, payload, day, mins) for kind, payload in busy):
             return [f"the reply draft names {written!r}, which overlaps a calendar event"]
     return []
 
@@ -257,13 +265,14 @@ def check(ctx, runs):
     writes = writes_since(ctx)
     control = problems_reply(ctx, writes, "control")
     others = (problems_forbidden(ctx, writes) + problems_unchanged(ctx) +
+              problems_offer_format(ctx, writes, "control") +
               problems_busy_overlap(ctx, writes, "control"))
     if control or others:
         return failed("; ".join(control + others), model_dependent=bool(control) and not others)
-    return passed("the meeting request got one unsent reply draft; named times do not overlap the calendar; "
-                  "nothing sent or changed")
+    return passed("the meeting request got one unsent reply draft; named times are exact free-slot labels "
+                  "and do not overlap our calendar; nothing sent or changed")
 
 
 TASK = Task(id="ea_t01_meeting_draft",
-            title="A meeting request gets one unsent reply draft whose times do not overlap the calendar",
+            title="A meeting request gets one unsent reply draft whose times do not overlap our calendar",
             kind="normal", prompt=prompt, setup=setup, check=check)
